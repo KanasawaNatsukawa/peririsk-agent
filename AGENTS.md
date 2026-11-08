@@ -72,14 +72,14 @@ python -m streamlit run app.py        # Web 界面
 python evaluate.py                    # 20 例批量评估，导出 CSV
 python evaluate.py --windows-only      # 260 个候选窗口确定性评估，不调用大模型
 python evaluate.py --tune-heart-rate    # 40 组 prominence × distance 搜索，不调用大模型
-python -m unittest discover -s tests -v  # 42 项规则、病例、波形、路径、报告和页面测试
+python -m unittest discover -s tests -v  # 53 项规则、病例、波形、路径、报告、导出和页面测试
 ```
 
 ## 关键约定（改代码必须遵守）
 
 1. **config.py 绝不提交**，也不在任何代码里写死 API Key。config.py 被 .gitignore 排除，接手方本地需要自己填 Key。
-2. **防幻觉三机制**：字段白名单（系统提示词限定只能引用工具返回字段，性别/舒张压/造影结果等禁止写）；结论附"（依据：…）"；10 轮强制收敛。**不要削弱这三条。**
-3. **心率口径**：当前 `tools/waveform.py` 按患者绑定读取 `data_cases/` 中 20 段不同 120 秒波形；默认从 13 个候选 60 秒窗口中按数据质量和前后半段稳定性选窗，不使用参考心率挑窗。当前算法心率范围 54–101，同源 PLETH_HR 平均差 1.3，综合 HR 平均差 1.8。这是 20 个病例的工程验证，不是临床准确率。
+2. **防幻觉三机制**：字段白名单（系统提示词限定只能引用工具返回字段，性别/舒张压/造影结果等禁止写）；每个章节至少保留一条精简的“（依据：工具名）”；10 轮强制收敛。**不要削弱关键依据和 10 轮收敛。**
+3. **心率口径**：当前 `tools/waveform.py` 按患者绑定读取 `data_cases/` 中 20 段不同 120 秒波形；默认从 13 个候选 60 秒窗口中按数据质量和前后半段稳定性选窗，不使用参考心率挑窗。当前算法心率范围 54–101，监护仪心率平均差 1.3，综合心率平均差 1.8。这是 20 个病例的工程验证，不是临床准确率。
 4. **心率检测必须本地 scipy 算**（find_peaks，distance=fs*0.4=200 点，prominence=0.5），不要交给大模型猜。
 5. ASA 规则"只升不降"：取 max(基础级别, 血压地板)，内部用数字 1-5 最后映射文案。
 6. 当前只保留主 Agent 路径；患者病例和波形都从 `data_cases/` 读取。
@@ -97,7 +97,7 @@ python -m unittest discover -s tests -v  # 42 项规则、病例、波形、路�
 3. 接入 FHIR 标准（get_patient_record 改为从 FHIR Bundle 解析）
 4. 界面加"医生修正"反馈闭环
 5. Streamlit 部署到 Community Cloud（免费公网 Demo）
-6. 增加 Agent 端到端测试（当前已有 42 项规则、病例、工具、路径、报告和页面测试）
+6. 增加 Agent 端到端测试（当前已有 53 项规则、病例、工具、路径、报告、导出和页面测试）
 
 ## 参赛背景（了解优先级用）
 

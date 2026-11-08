@@ -22,7 +22,7 @@ class TestStreamlitInputs(unittest.TestCase):
 
     def test_twin_lab_reacts_to_blood_pressure_and_faults(self):
         app = AppTest.from_file("../app.py").run(timeout=20)
-        app.session_state["main_workspace_tab"] = "数字孪生推演"
+        app.session_state["main_workspace_tab"] = "虚拟患者推演"
         app.run(timeout=20)
         self.assertFalse(app.exception)
 

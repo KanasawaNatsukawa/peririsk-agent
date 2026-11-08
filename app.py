@@ -16,6 +16,8 @@ import patient
 import peririsk_agent as agent     # 用来在开跑前切换"当前患者"，Agent 本身一行不改
 import twin_lab
 from peririsk_agent import run_agent
+from report_export import build_report_docx
+from report_guard import highlight_key_facts
 
 st.set_page_config(
     page_title="PeriRisk 围术期风险评估智能体",
@@ -26,6 +28,27 @@ st.set_page_config(
 # ---- 页面标题 ----
 st.title("PeriRisk 围术期风险评估智能体")
 st.caption("Agent 自主调度工具：查病历 → 检查数据质量 → 心率分析 → 稳定性复核 → ASA 分级")
+st.html(
+    """
+    <style>
+    .st-key-risk-report p {
+        line-height: 1.8;
+        margin-bottom: 0.8rem;
+    }
+    .st-key-risk-report h1 {
+        font-size: 2rem;
+        line-height: 1.35;
+        margin-bottom: 0.8rem;
+    }
+    .st-key-risk-report h2,
+    .st-key-risk-report h3 {
+        font-size: 1.25rem;
+        line-height: 1.4;
+        margin: 0.9rem 0 0.55rem;
+    }
+    </style>
+    """
+)
 
 
 # ---- 工具名 → 人类可读的中文动作（写进"[思考轮N] 正在…"标题）----
@@ -60,7 +83,7 @@ def humanize_result(name, result):
         return (
             f"数据质量 {result.get('波形质量')}，"
             f"有效采样点 {result.get('有效采样点比例', 0) * 100:.1f}%，"
-            f"自动选窗 {result.get('选择窗口起始秒')}–{result.get('选择窗口结束秒')} 秒，"
+            f"自动选择分析窗口 {result.get('选择窗口起始秒')}–{result.get('选择窗口结束秒')} 秒，"
             f"异常采样点 {result.get('异常采样点', 0)} 个，"
             f"可继续分析：{'是' if result.get('是否可以继续分析') else '否'}"
         )
@@ -68,11 +91,10 @@ def humanize_result(name, result):
         waveform_id = result.get("波形ID", "?")
         start = result.get("分析窗口起始秒", "?")
         end = result.get("分析窗口结束秒", "?")
-        pleth_hr = result.get("PLETH_HR", result.get("监护仪对照心率"))
-        hr = result.get("HR")
         return (f"算法心率 {result.get('算法心率')} 次/分"
-                f"（{waveform_id}，自动选择 {start}–{end} 秒；PLETH_HR {pleth_hr}，"
-                f"综合 HR {hr}；检测心跳 {result.get('检测心跳次数')} 次）")
+                f"（{waveform_id}，自动选择 {start}–{end} 秒；"
+                f"监护仪对照心率 {result.get('监护仪对照心率')}；"
+                f"检测心跳 {result.get('检测心跳次数')} 次）")
     if name == "compare_hr_windows":
         return (
             f"最大心率差 {result.get('最大心率差')} 次/分，"
@@ -132,7 +154,10 @@ class ThoughtRenderer:
             if ev["passed"]:
                 thought("  ✓ 程序校验: 报告字段与依据格式通过")
             else:
-                thought("  ! 程序校验发现问题，正在要求模型修正: " + "；".join(ev["issues"]))
+                thought(
+                    "  ! 初次报告格式不完整，本地程序已拦截，"
+                    "正在要求模型补全后重写: " + "；".join(ev["issues"])
+                )
             time.sleep(0.5)
 
 
@@ -155,6 +180,14 @@ def load_twin_waveform(
 @st.cache_data(ttl="1h", max_entries=10)
 def load_twin_window_quality(waveform_id, cache_version=2):
     return twin_lab.candidate_quality_view(waveform_id)
+
+
+@st.cache_data(ttl="1h", max_entries=20, show_spinner=False)
+def make_report_docx(report, patient_name):
+    try:
+        return build_report_docx(report, patient_name)
+    except ValueError:
+        return None
 
 
 def waveform_chart(waveform_df, peaks_df):
@@ -187,7 +220,7 @@ def waveform_chart(waveform_df, peaks_df):
         },
         "yAxis": {
             "type": "value",
-            "name": "PLETH（a.u.）",
+            "name": "脉搏波幅度（相对值）",
             "scale": True,
             "axisLabel": {"color": "#667085"},
             "nameTextStyle": {"color": "#475467"},
@@ -235,7 +268,7 @@ def waveform_chart(waveform_df, peaks_df):
 
 
 def candidate_quality_heatmap(candidates):
-    """构造全部候选窗口的质量热力图。"""
+    """构造全部候选时间段的质量热力图。"""
     candidates = sorted(candidates, key=lambda item: item["起始秒"])
     x_labels = [
         f"{item['起始秒']}–{item['结束秒']}"
@@ -266,7 +299,7 @@ def candidate_quality_heatmap(candidates):
             [f"{item['前后半段心率差']:.1f}" for item in candidates],
         ),
         (
-            "同源差（仅评估）",
+            "监护仪心率差（仅评估）",
             [
                 max(0.0, 100 - item["同源差"] * 10)
                 for item in candidates
@@ -327,7 +360,7 @@ def candidate_quality_heatmap(candidates):
             },
         },
         "series": [{
-            "name": "候选窗口质量",
+            "name": "候选时间段质量",
             "type": "heatmap",
             "data": data,
             "emphasis": {
@@ -341,9 +374,9 @@ def candidate_quality_heatmap(candidates):
 
 
 def policy_comparison_chart(policies):
-    """构造四种选窗策略的误差对比条形图。"""
+    """构造四种分析窗口选择策略的误差对比条形图。"""
     labels = [
-        "参考最优（仅评估）"
+        "理论上限（仅评估）"
         if item["策略"] == "参考最优"
         else item["策略"]
         for item in policies
@@ -353,7 +386,7 @@ def policy_comparison_chart(policies):
         "grid": {"left": 116, "right": 34, "top": 38, "bottom": 28},
         "legend": {
             "top": 0,
-            "data": ["同源差", "综合HR差"],
+            "data": ["监护仪心率差", "综合心率差"],
             "textStyle": {"color": "#475467"},
         },
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
@@ -371,14 +404,14 @@ def policy_comparison_chart(policies):
         },
         "series": [
             {
-                "name": "同源差",
+                "name": "监护仪心率差",
                 "type": "bar",
                 "data": [item["同源差"] for item in policies],
                 "label": {"show": True, "position": "right"},
                 "itemStyle": {"color": "#2F6BFF"},
             },
             {
-                "name": "综合HR差",
+                "name": "综合心率差",
                 "type": "bar",
                 "data": [item["综合HR差"] for item in policies],
                 "label": {"show": True, "position": "right"},
@@ -389,7 +422,7 @@ def policy_comparison_chart(policies):
 
 
 assessment_tab, lab_tab = st.tabs(
-    ["临床评估", "数字孪生推演"],
+    ["临床评估", "虚拟患者推演"],
     key="main_workspace_tab",
     on_change="rerun",
 )
@@ -444,16 +477,39 @@ if assessment_tab.open:
                 status.update(label="分析完成", state="complete")
 
             st.divider()
-            st.subheader("术前风险评估报告")
-            st.markdown(report)
+            with st.container(key="risk-report"):
+                st.markdown(
+                    highlight_key_facts(report),
+                    unsafe_allow_html=True,
+                )
+            patient_name = patient.PATIENTS[patient_label]["姓名"]
+            report_docx = make_report_docx(report, patient_name)
+            if report_docx:
+                st.download_button(
+                    "下载完整报告 Word（可打印）",
+                    data=report_docx,
+                    file_name=f"PeriRisk_术前风险评估报告_{patient_name}.docx",
+                    mime=(
+                        "application/vnd.openxmlformats-officedocument."
+                        "wordprocessingml.document"
+                    ),
+                    icon=":material/download:",
+                    on_click="ignore",
+                    width="content",
+                )
+                st.caption(
+                    "Word 文件包含完整的三段式报告，"
+                    "可直接打印或另存为 PDF喵"
+                )
             st.divider()
             st.success(f"评估完成（共 {rounds} 轮思考）")
 
 if lab_tab.open:
     with lab_tab:
-        st.subheader("数字孪生场景推演")
+        st.subheader("虚拟患者场景推演")
         st.caption(
-            "拖动虚拟血压或注入故障，观察患者状态、ASA 分级和 Agent 工具路径如何变化。"
+            "拖动虚拟患者指标或注入数据故障，观察风险分级和 Agent 工具路径如何变化。"
+            "本页用于验证数字孪生中的风险决策层，不是完整数字孪生。"
         )
 
         patient_label = st.selectbox(
@@ -477,7 +533,7 @@ if lab_tab.open:
             ) or 10
         with controls_right:
             scenario = st.segmented_control(
-                "故障注入",
+                "模拟异常",
                 twin_lab.SCENARIOS,
                 default="正常",
                 key="twin_scenario",
@@ -557,7 +613,7 @@ if lab_tab.open:
                     f"显示前 {display_seconds} 秒**"
                 )
                 st.caption(
-                    f"从 120 秒原始数据扫描 {wave['候选窗口数']} 个候选窗口："
+                    f"从 120 秒原始数据扫描 {wave['候选窗口数']} 个候选时间段："
                     f"{wave['窗口选择说明']}。"
                 )
                 st.echarts_chart(
@@ -588,7 +644,7 @@ if lab_tab.open:
                 metric_a, metric_b = st.columns(2)
                 metric_a.metric("算法心率", f"{wave['算法心率']:.1f}")
                 metric_b.metric("监护仪心率", f"{wave['PLETH_HR']:.1f}")
-                st.caption("单位：次/分 · 监护仪心率来自 PLETH_HR")
+                st.caption("单位：次/分 · 监护仪心率为参考值")
                 final_grade = simulated["最终分级"]
                 grade_short = final_grade.split("（", 1)[0]
                 st.metric(
@@ -626,12 +682,13 @@ if lab_tab.open:
                 else:
                     st.success("数据质量通过，可继续完成风险评估。")
 
-        st.markdown("#### 选窗质量热力图")
+        st.markdown("#### 分析窗口质量热力图")
         with st.container(border=True):
             st.caption(
-                "横轴为 120 秒原始数据中的 13 个候选 60 秒窗口，"
+                "横轴为 120 秒原始数据中的 13 个候选 60 秒时间段，"
                 "绿色越深表示质量越好，黄色边框表示工具最终选择。"
-                "“同源差”只用于评估展示，不参与选窗。"
+                "“监护仪心率差”表示算法心率与监护仪参考心率的差值，"
+                "只用于评估展示，不参与自动选择分析窗口。"
             )
             st.echarts_chart(
                 candidate_quality_heatmap(window_quality["候选窗口"]),
@@ -646,7 +703,7 @@ if lab_tab.open:
             quality_table = pd.DataFrame([
                 {
                     "质量排名": item["质量排名"],
-                    "窗口": f"{item['起始秒']}–{item['结束秒']} 秒",
+                    "时间段": f"{item['起始秒']}–{item['结束秒']} 秒",
                     "工具选择": "是" if item["是否选中"] else "否",
                     "异常/缺失": (
                         f"{item['异常采样点']} / {item['缺失采样点']}"
@@ -655,8 +712,8 @@ if lab_tab.open:
                     "算法/参考心率": (
                         f"{item['算法心率']:.1f} / {item['PLETH_HR']:.1f}"
                     ),
-                    "同源差": item["同源差"],
-                    "综合HR差": item["综合HR差"],
+                    "监护仪心率差": item["同源差"],
+                    "综合心率差": item["综合HR差"],
                 }
                 for item in window_quality["候选窗口"]
             ])
@@ -673,30 +730,30 @@ if lab_tab.open:
                         "半窗心率差",
                         format="%.1f",
                     ),
-                    "同源差": st.column_config.NumberColumn(
-                        "同源差",
+                    "监护仪心率差": st.column_config.NumberColumn(
+                        "监护仪心率差",
                         format="%.1f",
                     ),
-                    "综合HR差": st.column_config.NumberColumn(
-                        "综合HR差",
+                    "综合心率差": st.column_config.NumberColumn(
+                        "综合心率差",
                         format="%.1f",
                     ),
                 },
-                alt=f"{patient_name} 的候选窗口详细指标",
+                alt=f"{patient_name} 的候选时间段详细指标",
             )
-            st.markdown("##### 选窗策略对比")
+            st.markdown("##### 分析窗口选择策略对比")
             policy_table = pd.DataFrame([
                 {
                     "策略": (
-                        "参考最优（仅评估）"
+                        "理论上限（仅评估）"
                         if item["策略"] == "参考最优"
                         else item["策略"]
                     ),
-                    "窗口": f"{item['窗口起始秒']}–{item['窗口结束秒']} 秒",
+                    "时间段": f"{item['窗口起始秒']}–{item['窗口结束秒']} 秒",
                     "算法心率": item["算法心率"],
-                    "PLETH_HR": item["PLETH_HR"],
-                    "同源差": item["同源差"],
-                    "综合HR差": item["综合HR差"],
+                    "监护仪对照心率": item["PLETH_HR"],
+                    "监护仪心率差": item["同源差"],
+                    "综合心率差": item["综合HR差"],
                 }
                 for item in window_quality["策略对比"]
             ])
@@ -706,7 +763,7 @@ if lab_tab.open:
                 width="stretch",
                 theme=None,
                 key="twin_window_policy_chart",
-                alt=f"{patient_name} 的四种选窗策略误差对比",
+                alt=f"{patient_name} 的四种分析窗口选择策略误差对比",
             )
             st.dataframe(
                 policy_table,
@@ -717,23 +774,23 @@ if lab_tab.open:
                         "算法心率",
                         format="%.1f",
                     ),
-                    "PLETH_HR": st.column_config.NumberColumn(
-                        "PLETH_HR",
+                    "监护仪对照心率": st.column_config.NumberColumn(
+                        "监护仪对照心率",
                         format="%.1f",
                     ),
-                    "同源差": st.column_config.NumberColumn(
-                        "同源差",
+                    "监护仪心率差": st.column_config.NumberColumn(
+                        "监护仪心率差",
                         format="%.1f",
                     ),
-                    "综合HR差": st.column_config.NumberColumn(
-                        "综合HR差",
+                    "综合心率差": st.column_config.NumberColumn(
+                        "综合心率差",
                         format="%.1f",
                     ),
                 },
-                alt=f"{patient_name} 的选窗策略明细",
+                alt=f"{patient_name} 的分析窗口选择策略明细",
             )
             st.caption(
-                "“参考最优”直接使用参考答案挑窗，只用于展示理论下界，"
+                "“理论上限”直接使用参考答案挑窗，只用于展示理论下界，"
                 "不能进入真实 Agent 策略。"
             )
 
@@ -781,6 +838,7 @@ if lab_tab.open:
             st.caption("该路径根据场景和数据质量变化，不是固定执行全部工具。")
 
         st.caption(
-            "故障注入仅作用于当前页面演示，不修改病例文件；"
-            "本页不是临床决策系统，ASA 仍为简化规则。"
+            "模拟异常仅作用于当前页面演示，不修改病例文件；"
+            "本页是静态场景推演，不包含实时同步或生理仿真；"
+            "不是临床决策系统，ASA 仍为简化规则。"
         )
