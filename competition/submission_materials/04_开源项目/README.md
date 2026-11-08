@@ -10,6 +10,10 @@
 
 ![临床评估与智能体分析](images/clinical_assessment.png)
 
+Agent 会展示每一轮的工具调用和返回结果，便于核对分析路径：
+
+![Agent 思考过程与工具调用](images/agent_thinking.png)
+
 信息集齐后生成三段式报告（风险评估 / 麻醉关注点 / 建议），每个章节保留精简的工具依据：
 
 ![完整术前风险评估报告](images/full_report.png)
