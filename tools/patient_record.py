@@ -1,6 +1,7 @@
 """工具 1：查询当前患者病历。"""
 
 from patient import DEFAULT_WAVEFORM_ID, PATIENT_WAVEFORMS
+from preop_context import PREOP_CONTEXT
 from runtime_state import get_patient
 
 
@@ -20,7 +21,10 @@ SCHEMA = {
 
 def get_patient_record():
     patient = get_patient()
-    record = dict(patient)
+    record = {
+        **dict(patient),
+        **dict(PREOP_CONTEXT.get(patient["姓名"], {})),
+    }
     record["波形ID"] = PATIENT_WAVEFORMS.get(
         patient["姓名"],
         DEFAULT_WAVEFORM_ID,

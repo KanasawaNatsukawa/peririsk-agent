@@ -16,3 +16,10 @@ tmp/
 competition/submission_packages/
 *.inspect.ndjson
 final-inspect.ndjson
+
+# 本地论文、报告与演示文稿的构建缓存和临时文件
+.paper-build/
+.presentation-build/
+.ppt-analysis/
+.chart-data-*/
+paper_output/~$*

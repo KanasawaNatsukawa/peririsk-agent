@@ -18,6 +18,12 @@ import twin_lab
 from peririsk_agent import run_agent
 from report_export import build_report_docx
 from report_guard import highlight_key_facts
+from workflow_profiles import (
+    DEFAULT_PROFILE,
+    PROFILE_ORDER,
+    get_profile,
+    list_profile_options,
+)
 
 st.set_page_config(
     page_title="PeriRisk 围术期风险评估智能体",
@@ -27,7 +33,7 @@ st.set_page_config(
 
 # ---- 页面标题 ----
 st.title("PeriRisk 围术期风险评估智能体")
-st.caption("Agent 自主调度工具：查病历 → 检查数据质量 → 心率分析 → 稳定性复核 → ASA 分级")
+st.caption("有界自主调度：大模型在合法动作集中选择工具，本地执行器核验参数与安全门槛")
 st.html(
     """
     <style>
@@ -59,6 +65,20 @@ TOOL_DESC = {
     "compare_hr_windows": "比较心率窗口稳定性",
     "assess_asa_grade": "计算ASA麻醉分级",
 }
+
+
+PROFILE_OPTIONS = list_profile_options()
+PROFILE_LABEL_TO_KEY = {
+    profile["label"]: profile["key"]
+    for profile in PROFILE_OPTIONS
+}
+
+
+def sync_task_to_profile():
+    """切换使用场景时，把任务输入框同步为该模式的默认任务。"""
+    label = st.session_state.get("workflow_profile_label")
+    key = PROFILE_LABEL_TO_KEY.get(label, DEFAULT_PROFILE)
+    st.session_state["agent_task"] = get_profile(key)["default_task"]
 
 
 def fmt_args(args):
@@ -126,37 +146,67 @@ def thought(text):
 class ThoughtRenderer:
     """把 Agent 事件流渲染成灰色小字逐行的思考过程。
 
-    每写出一条停 0.5 秒，模拟真实思考节奏。
-    round 事件先缓存，等同一轮第一个工具调用来了，
-    再补打"[思考轮N] 正在{动作}…"标题——这样标题能写清这轮在干嘛。
+    round 事件表示本地执行器即将运行模型选择的工具步骤，先缓存编号与名称；
+    工具调用来了再显示。被执行器拒绝的动作单独显示拦截原因。
+    报告生成事件表示证据已收齐，模型根据真实证据撰写或修正说明草稿。
     """
 
     def __init__(self):
         self._pending_round = None
+        self.ledger = None
+        self.metrics = None
 
     def __call__(self, ev):
         if ev["type"] == "round":
-            # 先攒着，等工具调用来了再决定标题写什么
-            self._pending_round = ev["round_no"]
+            self._pending_round = ev
         elif ev["type"] == "tool_call":
-            # 这一轮的第一个工具调用：补打带具体动作的轮次标题
             if self._pending_round is not None:
-                desc = TOOL_DESC.get(ev["name"], "思考")
-                thought(f"[思考轮 {self._pending_round}] 正在{desc}...")
+                pending = self._pending_round
+                title = pending.get("stage_title") or TOOL_DESC.get(
+                    ev["name"], "执行本地工具"
+                )
+                thought(
+                    f"[执行步骤 {pending['round_no']}] {title}..."
+                )
                 time.sleep(0.5)
                 self._pending_round = None
             thought(f"  → 调用工具: {ev['name']}({fmt_args(ev['args'])})")
             time.sleep(0.5)
         elif ev["type"] == "tool_result":
-            thought(f"  ✓ 返回: {humanize_result(ev['name'], ev['result'])}")
+            if "错误" in ev["result"]:
+                thought(f"  ✗ 工具执行失败: {ev['result']['错误']}")
+            else:
+                thought(f"  ✓ 返回: {humanize_result(ev['name'], ev['result'])}")
             time.sleep(0.5)
+        elif ev["type"] == "ledger_ready":
+            self.ledger = ev["ledger"]
+            stats = self.ledger["统计"]
+            thought(
+                f"  ✓ 术前资料台账: 已确认 {stats['已确认项']}/{stats['应核对项']} 项，"
+                f"关键缺失 {stats['关键缺失项']} 项"
+            )
+            time.sleep(0.5)
+        elif ev["type"] == "agent_rejection":
+            thought(
+                f"  ! 本地执行器已拦截不合规调用 {ev['tool']}："
+                f"{ev['reason']}"
+            )
+            time.sleep(0.5)
+        elif ev["type"] == "report_generation":
+            if ev.get("is_correction"):
+                thought("  → 报告未通过检查，模型按具体问题修正...")
+            else:
+                thought("  → 证据收集完成，模型根据真实工具返回撰写结果...")
+            time.sleep(0.5)
+        elif ev["type"] == "workflow_metrics":
+            self.metrics = ev["metrics"]
         elif ev["type"] == "report_validation":
             if ev["passed"]:
-                thought("  ✓ 程序校验: 报告字段与依据格式通过")
+                thought("  ✓ 本地核对: 报告格式、依据与关键事实通过")
             else:
                 thought(
-                    "  ! 初次报告格式不完整，本地程序已拦截，"
-                    "正在要求模型补全后重写: " + "；".join(ev["issues"])
+                    "  ! 模型草稿未通过本地格式/事实核对，已拦截，"
+                    "正在要求模型修正: " + "；".join(ev["issues"])
                 )
             time.sleep(0.5)
 
@@ -421,6 +471,12 @@ def policy_comparison_chart(policies):
     }
 
 
+if "workflow_profile_label" not in st.session_state:
+    st.session_state["workflow_profile_label"] = get_profile(DEFAULT_PROFILE)["label"]
+if "agent_task" not in st.session_state:
+    st.session_state["agent_task"] = get_profile(DEFAULT_PROFILE)["default_task"]
+
+
 assessment_tab, lab_tab = st.tabs(
     ["临床评估", "虚拟患者推演"],
     key="main_workspace_tab",
@@ -430,6 +486,23 @@ assessment_tab, lab_tab = st.tabs(
 if assessment_tab.open:
     with assessment_tab:
         # ---- 输入区：患者 + 自然语言任务 ----
+        profile_label = st.selectbox(
+            "使用场景（流程模式）",
+            [profile["label"] for profile in PROFILE_OPTIONS],
+            key="workflow_profile_label",
+            on_change=sync_task_to_profile,
+            help=(
+                "三种模式使用相同的本地工具，但按医生当前任务走不同最小路径。"
+                "当前是规则化流程配置，不是从历史点击日志学习出的偏好模型。"
+            ),
+        )
+        selected_profile = get_profile(
+            PROFILE_LABEL_TO_KEY.get(profile_label, DEFAULT_PROFILE)
+        )
+        st.caption(
+            f"当前模式：{selected_profile['label']}——"
+            f"{selected_profile['description']}"
+        )
         with st.form("assessment_form", border=True):
             patient_label = st.selectbox(
                 "选择评估患者",
@@ -438,13 +511,12 @@ if assessment_tab.open:
             )
             task = st.text_area(
                 "评估任务",
-                value="请为当前患者完成完整术前风险评估并输出报告。",
                 height=110,
                 max_chars=1000,
                 key="agent_task",
                 help=(
-                    "可以输入完整评估、只计算心率、比较不同窗口等任务。"
-                    "系统会按任务和数据状态决定调用哪些工具。"
+                    "切换流程模式会自动填入该模式的默认任务；仍可按需修改措辞。"
+                    "模式会限制模型可见和可执行的工具。"
                 ),
             )
             submitted = st.form_submit_button(
@@ -452,11 +524,6 @@ if assessment_tab.open:
                 icon=":material/play_arrow:",
                 width="stretch",
             )
-
-        st.caption(
-            "示例：只计算当前患者心率，不评估 ASA；"
-            "或：完成完整术前风险评估并输出报告。"
-        )
 
         if submitted:
             task = task.strip()
@@ -471,38 +538,103 @@ if assessment_tab.open:
             )
             with st.status("正在调用大模型分析…", expanded=True) as status:
                 renderer = ThoughtRenderer()
-                report, rounds = run_agent(task, on_event=renderer)
-                thought("信息收集完毕，正在生成评估报告...")
+                report, rounds = run_agent(
+                    task,
+                    on_event=renderer,
+                    profile_key=selected_profile["key"],
+                )
+                thought("信息收集完毕，正在组织结果...")
                 time.sleep(0.5)
                 status.update(label="分析完成", state="complete")
 
+            st.session_state["assessment_result"] = {
+                "report": report,
+                "rounds": rounds,
+                "profile_label": selected_profile["label"],
+                "patient_name": patient.PATIENTS[patient_label]["姓名"],
+                "task": task,
+                "metrics": renderer.metrics,
+                "ledger": renderer.ledger,
+            }
+            st.session_state["assessment_status"] = "pending"
+
+        result = st.session_state.get("assessment_result")
+        if result:
+            result_status = st.session_state.get("assessment_status", "pending")
             st.divider()
+            if result_status == "pending":
+                st.warning(
+                    "当前为待医生确认草稿。系统只完成资料核对、规则计算和文字整理；"
+                    "确认前不作为最终报告，也不开放导出。"
+                )
+            elif result_status == "confirmed":
+                st.success("医生已核对确认，本次结果可导出为报告草稿。")
+            else:
+                st.warning(
+                    "医生已退回：本次结果不采用且不开放导出。系统不会直接编辑"
+                    "已生成的结论；请修改输入资料或任务后重新运行流程。"
+                )
+
             with st.container(key="risk-report"):
                 st.markdown(
-                    highlight_key_facts(report),
+                    highlight_key_facts(result["report"]),
                     unsafe_allow_html=True,
                 )
-            patient_name = patient.PATIENTS[patient_label]["姓名"]
-            report_docx = make_report_docx(report, patient_name)
-            if report_docx:
-                st.download_button(
-                    "下载完整报告 Word（可打印）",
-                    data=report_docx,
-                    file_name=f"PeriRisk_术前风险评估报告_{patient_name}.docx",
-                    mime=(
-                        "application/vnd.openxmlformats-officedocument."
-                        "wordprocessingml.document"
-                    ),
-                    icon=":material/download:",
-                    on_click="ignore",
-                    width="content",
+
+            action_left, action_right = st.columns(2)
+            if result_status == "pending":
+                with action_left:
+                    if st.button(
+                        "医生已核对，确认采用",
+                        key="confirm_assessment",
+                        icon=":material/verified:",
+                        width="stretch",
+                    ):
+                        st.session_state["assessment_status"] = "confirmed"
+                        st.rerun()
+                with action_right:
+                    if st.button(
+                        "退回（不采用，不导出）",
+                        key="return_assessment",
+                        icon=":material/undo:",
+                        width="stretch",
+                    ):
+                        st.session_state["assessment_status"] = "returned"
+                        st.rerun()
+
+            if result.get("metrics"):
+                with st.expander("工程指标（本次运行）", expanded=False):
+                    st.json(result["metrics"])
+
+            if result_status == "confirmed":
+                report_docx = make_report_docx(
+                    result["report"],
+                    result["patient_name"],
                 )
-                st.caption(
-                    "Word 文件包含完整的三段式报告，"
-                    "可直接打印或另存为 PDF喵"
-                )
-            st.divider()
-            st.success(f"评估完成（共 {rounds} 轮思考）")
+                if report_docx:
+                    st.download_button(
+                        "下载已确认报告 Word（可打印）",
+                        data=report_docx,
+                        file_name=(
+                            f"PeriRisk_术前风险核对摘要_"
+                            f"{result['patient_name']}.docx"
+                        ),
+                        mime=(
+                            "application/vnd.openxmlformats-officedocument."
+                            "wordprocessingml.document"
+                        ),
+                        icon=":material/download:",
+                        on_click="ignore",
+                        width="content",
+                    )
+                    st.caption(
+                        "导出发生在医生确认之后；报告是规则范围内草稿，"
+                        "不是医疗器械结论喵"
+                    )
+            st.caption(
+                f"本次流程：{result['profile_label']}，"
+                f"共 {result['rounds']} 个流程步骤。"
+            )
 
 if lab_tab.open:
     with lab_tab:

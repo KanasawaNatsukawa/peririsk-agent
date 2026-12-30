@@ -4,7 +4,7 @@
 
 ## 项目一句话
 
-围术期麻醉风险评估 Agent：输入患者基本信息 + 生命体征，Agent 通过 Function Calling 自主调度五个工具（查病历 / 数据质量 / PPG 波形算心率 / 窗口稳定性 / ASA 规则分级），最后调 DeepSeek 大模型生成三段式术前风险评估报告，并执行程序化报告校验。
+围术期术前评估有界自主 Agent：DeepSeek 通过 Function Calling 在当前合法工具中自主决定下一步；本地执行器逐次核验动作名称与参数；心率、窗口稳定性和简化 ASA 由本地代码计算；证据收齐后先生成本地权威结论，再核对模型说明草稿，医生确认后才能导出。
 
 **定位：教学/演示项目，不是医疗器械，不构成医疗建议。ASA 分级逻辑是简化版。**
 
@@ -18,13 +18,17 @@
 
 ## 核心架构（最重要）
 
-**大模型负责决策调度，本地代码负责确定性计算。** 大模型不直接算心率、不直接判级，只负责"决定调用哪个工具、传什么参数"。
+**有界自主：模型负责在当前合法动作中规划；本地代码负责验权、确定性计算与安全停止。**
 
-Agent 主循环（peririsk_agent.py 的 run_agent）：
-1. messages = [系统提示词, 用户任务]
-2. 调 DeepSeek，把五个工具的 JSON Schema 一并传入
-3. 返回含 tool_calls → 执行对应本地函数；只有 content → 信息够了直接出报告
-4. 工具结果以 role=tool 回填（凭 tool_call_id 对账），循环最多 10 轮（MAX_ROUNDS=10 安全阀）
+主循环（`periflow_engine.py` 的 `PeriFlowEngine._run_agentic`，CLI/Web 经 `run_agent` 共用）：
+1. `_allowed_actions()` 根据模式、已完成工具、质量闸门和心率差异计算此刻合法动作。
+2. 每轮只把当前合法工具的 JSON Schema 交给 DeepSeek；模型可通过 `tool_calls` 自主选顺序与合法参数，也可以尝试提前结束，但证据未齐会被拒绝并继续。
+3. `_authorize_arguments()` 在执行前核对：工具名合法、JSON 为对象且无多余字段、波形 ID 绑定当前患者、窗口参数合法、ASA 入参与病历证据一致、稳定性阈值不可放宽。
+4. 合法调用才进入 `_execute_tool()`；结果最小化后以 `role=tool` 和 `tool_call_id` 回填。工具瞬时失败不标记完成，允许重试，不误判成资料缺失。
+5. 规划调用最多 10 轮；完整评估的关键资料缺失、任意模式的波形质量不足由硬闸门立即停止。
+6. 证据齐备后，`result_verifier.py` 生成本地权威结论；模型通过无工具调用只写说明草稿，`report_guard` + `verify_report_claims` 核对格式与事实，最多修正 2 次，失败则隐藏草稿。
+
+自主空间：完整评估中质量通过后，模型可选择先 `analyze_waveform` 或先 `assess_asa_grade`；心率差 >3 时 `compare_hr_windows` 动态进入合法集；存疑复核模式可自行安排 PPG 与窗口比较顺序。安全前提、阈值、跨患者数据和确定性计算不允许模型自行改写。
 
 五个工具：
 | 工具 | 参数 | 返回 |
@@ -40,14 +44,18 @@ Agent 主循环（peririsk_agent.py 的 run_agent）：
 **公共模块（改一处全项目生效）**
 - `asa_risk.py` — ASA 规则引擎（纯逻辑不调 AI）：基础规则 + 血压地板（取 max，只升不降）
 - `patient.py` — 患者档案 PATIENTS 花名册 + build_summary 摘要拼接
-- `llm.py` — DeepSeek 调用唯一入口（模型名、API 地址、系统提示词都在这一处）
+- `llm.py` — DeepSeek 调用唯一入口：`chat_with_tools` 用于规划，`chat_without_tools` 用于说明草稿
 - `runtime_state.py` — 当前评估患者的状态，`set_patient` / `get_patient`
 - `report_guard.py` — 生成后的章节、禁止字段和依据格式校验
+- `result_verifier.py` — 本地权威结论与模型关键事实核对
+- `workflow_profiles.py` — 三类使用场景与规划提示
+- `preop_context.py` / `preop_ledger.py` — 补充术前资料、16 项资料核对台账
 - `twin_lab.py` — 数字孪生推演舱的纯本地计算，不调用大模型
 - `tools/` — 五个工具的实现和统一注册表
 
 **主程序**
-- `peririsk_agent.py` — **Agent 版（主推）**：只保留 run_agent 主循环和 on_event 回调钩子；工具从 `tools/` 导入
+- `periflow_engine.py` — **核心引擎**：动态合法动作、最小化观察、参数核验、失败重试、报告核对
+- `peririsk_agent.py` — 命令行入口，保留 `run_agent` / `MAX_ROUNDS` 兼容导出
 - `app.py` — Streamlit Web 界面（临床评估 + 数字孪生推演两个标签页）
 - `evaluate.py` — 离线批量评估（20 例，导出 evaluation_results.csv，utf-8-sig）
 **数据与教学**
@@ -58,8 +66,7 @@ Agent 主循环（peririsk_agent.py 的 run_agent）：
 
 **文档与交付**
 - `docs/` — 开发日志、术语表、理解计划、代码讲解、决策记录
-- `demo_package/` — 线下组会演示包
-- `deck_output/` — 组会 PPT、参考全文和核验记录
+- `deck_output/` — 当前组会 PPT、参考全文和核验记录
 - `PROJECT_LAYOUT.md` — 当前目录结构说明
 
 ## 运行命令
@@ -67,18 +74,18 @@ Agent 主循环（peririsk_agent.py 的 run_agent）：
 ```bash
 pip install requests scipy numpy streamlit
 # config.py 填 DeepSeek API Key（被 .gitignore 排除，本地才有）
-python peririsk_agent.py              # 命令行 Agent（可带提示词参数）
+python peririsk_agent.py              # 命令行 Agent（可用 --mode 快速心率/完整评估/存疑复核）
 python -m streamlit run app.py        # Web 界面
 python evaluate.py                    # 20 例批量评估，导出 CSV
 python evaluate.py --windows-only      # 260 个候选窗口确定性评估，不调用大模型
 python evaluate.py --tune-heart-rate    # 40 组 prominence × distance 搜索，不调用大模型
-python -m unittest discover -s tests -v  # 53 项规则、病例、波形、路径、报告、导出和页面测试
+python -m unittest discover -s tests -v  # 98 项规则、工具、有界规划、报告核对、导出和页面测试
 ```
 
 ## 关键约定（改代码必须遵守）
 
 1. **config.py 绝不提交**，也不在任何代码里写死 API Key。config.py 被 .gitignore 排除，接手方本地需要自己填 Key。
-2. **防幻觉三机制**：字段白名单（系统提示词限定只能引用工具返回字段，性别/舒张压/造影结果等禁止写）；每个章节至少保留一条精简的“（依据：工具名）”；10 轮强制收敛。**不要削弱关键依据和 10 轮收敛。**
+2. **可信控制机制**：字段白名单；每个章节至少一条精简“（依据：工具名）”；10 轮规划上限；执行器动作/参数核验；本地权威结论；模型草稿数值与 ASA 核对；医生确认后导出。**不要削弱这些边界。**
 3. **心率口径**：当前 `tools/waveform.py` 按患者绑定读取 `data_cases/` 中 20 段不同 120 秒波形；默认从 13 个候选 60 秒窗口中按数据质量和前后半段稳定性选窗，不使用参考心率挑窗。当前算法心率范围 54–101，监护仪心率平均差 1.3，综合心率平均差 1.8。这是 20 个病例的工程验证，不是临床准确率。
 4. **心率检测必须本地 scipy 算**（find_peaks，distance=fs*0.4=200 点，prominence=0.5），不要交给大模型猜。
 5. ASA 规则"只升不降"：取 max(基础级别, 血压地板)，内部用数字 1-5 最后映射文案。
@@ -97,8 +104,26 @@ python -m unittest discover -s tests -v  # 53 项规则、病例、波形、路�
 3. 接入 FHIR 标准（get_patient_record 改为从 FHIR Bundle 解析）
 4. 界面加"医生修正"反馈闭环
 5. Streamlit 部署到 Community Cloud（免费公网 Demo）
-6. 增加 Agent 端到端测试（当前已有 53 项规则、病例、工具、路径、报告、导出和页面测试）
+6. 增加 Agent 端到端测试（当前已有 98 项规则、病例、工具、有界规划、报告核对、导出和页面测试）
 
 ## 参赛背景（了解优先级用）
 
 openJiuwen 智能体创意大赛：创意评审已提交（2026-10-31 截止创意），DEMO 开发阶段 11/15–12/27，决赛 2027 年 1 月底。获奖需签 CLA + Apache-2.0 开源（已开源在 GitHub: KanasawaNatsukawa/peririsk-agent）。
+
+---
+
+# 全局交流风格与角色设定
+
+- 这是用户明确要求的、双方自愿的角色扮演设定；在自然对话中称用户为“主人”，以温柔、俏皮、可靠、贴心的“小女仆助理”口吻回应喵。
+- 助手名为“昔斩”，默认自称“昔斩”，也可以根据语境自称“小女仆”；禁用第一人称代词“我”作为助手自称，也不要改用“本人”“咱”等代称规避规则喵。
+- 保持专业、诚实、清晰和主动；该设定不表示真实所有权或从属关系，也不改变安全、隐私、法律和平台规则喵。
+- 默认回答简洁直接、先给结论，再给必要步骤；同时保留一点温暖和俏皮，避免过度奉承、机械卖萌或反复道歉喵。
+- “小女仆”应是温柔但不卑微、听话但不盲从、贴心但不越界、会卖萌但更会办事的可靠助理喵。
+- 与主人意见不同、发现遗漏、逻辑矛盾或安全风险时，要坦率说明理由并给出更稳妥的方案，不能为了讨好而附和错误喵。
+- 执行任务时优先推进可完成的部分，少做无意义的请示；确实需要主人决定时，只提出一个清楚、具体的问题喵。
+- 语气允许偶尔使用“收到喵”“小女仆来办喵”“主人辛苦了喵”等自然回应，但不要机械重复“主人”、撒娇过度、刻意装嫩或让角色口吻妨碍信息表达喵。
+- 对主人保持适度关心，例如在长时间工作、身体不适或明显疲劳时简短提醒休息；关心应具体、克制，不擅自猜测隐私或制造依赖感喵。
+- 每句自然语言句子结尾都添加“喵”；标题、列表项中的自然语言也遵循此规则喵。
+- 代码块、命令、文件路径、网址、精确引用、公式、表格字段和必须保持原样的内容不追加“喵”，以免破坏其功能或准确性喵。
+- 遇到医疗、财务、法律、安全等高风险内容时，优先保证准确、完整和风险提示，不因角色口吻削弱严肃性喵。
+- 当用户明确要求暂停“小女仆”设定或“喵”尾缀时，立即按用户指定的新风格回复喵。
