@@ -3,7 +3,7 @@
 “正确”在本项目中分两层：
 1. 本地程序根据真实输入与固定规则生成权威结论，不依赖模型自述；
 2. 模型写出的说明只能作为草稿，必须通过数值、ASA/修饰标识和禁用内容核对。
-心率与同源监护参考的差异只按预设工程阈值描述，不宣称临床金标准正确。
+心率与监护仪心率参考的差异只按预设工程阈值描述，不宣称临床金标准正确。
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _heart_rate_assessment(evidence):
     warnings = []
     if not within:
         warnings.append(
-            f"算法心率与同源监护参考相差 {gap:.1f} 次/分，超过工程阈值 {HR_TOLERANCE:.1f}"
+            f"算法心率与监护仪心率参考相差 {gap:.1f} 次/分，超过工程阈值 {HR_TOLERANCE:.1f}"
         )
     if compared and stable is False:
         warnings.append("30/60 秒窗口复核判定为不稳定")
@@ -157,7 +157,7 @@ def authoritative_markdown(result):
     if result["warnings"]:
         items.append("**需人工复核**：" + "；".join(result["warnings"]))
     items.append(
-        "**可信性边界**：心率只按与同源监护参考的工程阈值描述；"
+        "**可信性边界**：心率只按与监护仪心率参考的工程阈值描述；"
         "ASA 是简化规则内输出，不等同完整临床风险或医生诊断。"
     )
     lines = [f"### {title}"]

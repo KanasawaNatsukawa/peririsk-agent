@@ -23,3 +23,16 @@ final-inspect.ndjson
 .ppt-analysis/
 .chart-data-*/
 paper_output/~$*
+
+# Codex 本地构建、编辑校验与交接临时资料
+.codex-build/
+.codex-finalizer/
+.trash/
+slide_fix/
+docx_qa/
+agent_handoff/
+
+# 个人求职、课程作业与杂物（不进入项目仓库）
+resume/
+final_assignment/
+杂物/
